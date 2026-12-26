@@ -211,14 +211,9 @@ jobs:
             echo "::warning::Pastikan sertifikat alias AED memiliki DN: $KEY_DNAME"
           fi
 
-      - name: Configure Gradle release signing (v1 + v2 -> META-INF/AED.SF & AED.RSA)
-        env:
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+      - name: Prepare Gradle build config (AGP 9 compatibility)
         run: |
           python3 - <<'EOF'
-          import os
-          import re
           from pathlib import Path
 
           gradle_path = Path("android/app/build.gradle")
@@ -226,71 +221,80 @@ jobs:
               raise SystemExit(f"ERROR: {gradle_path} tidak ditemukan!")
 
           content = gradle_path.read_text(encoding="utf-8")
-
           # AGP 9 removed legacy proguard-android.txt; upgrade defensively if present
-          content = content.replace("proguard-android.txt", "proguard-android-optimize.txt")
-
-          store_pw = os.environ["ANDROID_KEYSTORE_PASSWORD"]
-          key_pw = os.environ.get("ANDROID_KEY_PASSWORD") or store_pw
-
-          # Escape quotes/backslashes/dollar signs safely for Groovy double-quoted strings
-          def esc(val: str) -> str:
-              return val.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$")
-
-          # Step 1: Inject signingConfig inside buildTypes { release { ... } } BEFORE inserting signingConfigs
-          if "signingConfig signingConfigs.release" not in content:
-              pattern = re.compile(r"(buildTypes\s*\{[\s\S]*?\brelease\s*\{)")
-              if not pattern.search(content):
-                  raise SystemExit("ERROR: Blok buildTypes { release { ... } } tidak ditemukan di android/app/build.gradle")
-              content = pattern.sub(r"\1\n            signingConfig signingConfigs.release", content, count=1)
-
-          # Step 2: Insert signingConfigs block directly above buildTypes {
-          signing_block = (
-              "    signingConfigs {\n"
-              "        release {\n"
-              '            storeFile file("saskatv-release.jks")\n'
-              f'            storePassword "{esc(store_pw)}"\n'
-              '            keyAlias "AED"\n'
-              f'            keyPassword "{esc(key_pw)}"\n'
-              "            enableV1Signing true\n"
-              "            enableV2Signing true\n"
-              "        }\n"
-              "    }"
-          )
-
-          if "signingConfigs {" not in content:
-              bt_pattern = re.compile(r"^[ \t]*buildTypes\s*\{", re.MULTILINE)
-              if not bt_pattern.search(content):
-                  raise SystemExit("ERROR: Blok buildTypes { tidak ditemukan di android/app/build.gradle")
-              content = bt_pattern.sub(lambda m: f"{signing_block}\n\n{m.group(0)}", content, count=1)
-
-          # Sanity verification (without printing secrets)
-          bt_index = content.find("buildTypes")
-          sc_ref_index = content.find("signingConfig signingConfigs.release")
-          assert bt_index != -1 and sc_ref_index > bt_index, (
-              "ERROR: signingConfig signingConfigs.release harus berada di dalam buildTypes.release!"
-          )
-
-          gradle_path.write_text(content, encoding="utf-8")
-          print("Berhasil mengonfigurasi signingConfigs.release dan buildTypes.release (alias AED, v1+v2).")
+          updated = content.replace("proguard-android.txt", "proguard-android-optimize.txt")
+          if updated != content:
+              gradle_path.write_text(updated, encoding="utf-8")
+              print("Updated proguard-android.txt -> proguard-android-optimize.txt")
+          else:
+              print("android/app/build.gradle sudah siap untuk AGP 9.")
           EOF
 
-      - name: Build signed Release APK with Gradle
+      - name: Build unsigned Release APK with Gradle
         working-directory: android
         run: ./gradlew assembleRelease --no-daemon --stacktrace
 
-      - name: Verify APK signature and META-INF/AED.SF & META-INF/AED.RSA
+      - name: Align & Sign APK with apksigner (Alias AED -> META-INF/AED.SF & AED.RSA)
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          APK_FILE="android/app/build/outputs/apk/release/app-release.apk"
-          if [ ! -f "$APK_FILE" ]; then
-            echo "::error::APK release tidak ditemukan di $APK_FILE"
+          RELEASE_DIR="android/app/build/outputs/apk/release"
+          SOURCE_APK=""
+          if [ -f "$RELEASE_DIR/app-release-unsigned.apk" ]; then
+            SOURCE_APK="$RELEASE_DIR/app-release-unsigned.apk"
+          elif [ -f "$RELEASE_DIR/app-release.apk" ]; then
+            SOURCE_APK="$RELEASE_DIR/app-release.apk"
+          else
+            echo "::error::APK release tidak ditemukan di $RELEASE_DIR"
             find android/app/build/outputs/apk -maxdepth 3 2>/dev/null || true
             exit 1
           fi
+          echo "Source APK: $SOURCE_APK"
 
-          echo "=== Daftar File META-INF Tanda Tangan ==="
+          ZIPALIGN=$(find "$ANDROID_HOME/build-tools" -name zipalign | sort -V | tail -n 1 || true)
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1 || true)
+          if [ -z "$ZIPALIGN" ] || [ -z "$APKSIGNER" ]; then
+            echo "::error::zipalign atau apksigner tidak ditemukan di $ANDROID_HOME/build-tools"
+            exit 1
+          fi
+
+          WORK_APK="saskatv-work.apk"
+          ALIGNED_APK="saskatv-aligned.apk"
+          cp "$SOURCE_APK" "$WORK_APK"
+          # Remove any pre-existing signature entries (no-op on clean unsigned APK)
+          zip -d "$WORK_APK" 'META-INF/*.SF' 'META-INF/*.RSA' 'META-INF/*.DSA' 'META-INF/*.EC' 'META-INF/MANIFEST.MF' >/dev/null 2>&1 || true
+
+          "$ZIPALIGN" -f -p 4 "$WORK_APK" "$ALIGNED_APK"
+
+          export EFFECTIVE_KEY_PASSWORD="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+          # AGP writes META-INF/CERT.SF by default; apksigner --v1-signer-name AED guarantees META-INF/AED.SF & AED.RSA
+          "$APKSIGNER" sign \
+            --ks "$KEYSTORE_PATH" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+            --key-pass env:EFFECTIVE_KEY_PASSWORD \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --v1-signer-name "$KEY_ALIAS" \
+            --out SaskaTV-release.apk \
+            "$ALIGNED_APK"
+
+          rm -f "$WORK_APK" "$ALIGNED_APK"
+
+      - name: Verify APK signature and META-INF/AED.SF & META-INF/AED.RSA
+        run: |
+          APK_FILE="SaskaTV-release.apk"
+          if [ ! -f "$APK_FILE" ]; then
+            echo "::error::APK hasil tanda tangan tidak ditemukan di $APK_FILE"
+            exit 1
+          fi
+
+          echo "=== Isi META-INF di dalam APK ==="
           APK_ENTRIES=$(unzip -l "$APK_FILE")
-          printf '%s\n' "$APK_ENTRIES" | grep -E "META-INF/AED\.(SF|RSA)" || true
+          grep "META-INF/" <<< "$APK_ENTRIES" || true
+
           if ! grep -q "META-INF/AED.SF" <<< "$APK_ENTRIES"; then
             echo "::error::META-INF/AED.SF tidak ditemukan di dalam APK!"
             exit 1
@@ -307,8 +311,6 @@ jobs:
           fi
           echo "=== Verifikasi apksigner ==="
           "$APKSIGNER" verify --verbose --print-certs "$APK_FILE"
-
-          cp "$APK_FILE" SaskaTV-release.apk
 
       - name: Clean temporary keystore file
         if: always()
