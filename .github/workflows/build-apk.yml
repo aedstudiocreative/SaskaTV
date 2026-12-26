@@ -89,14 +89,69 @@ jobs:
             npx cap add android
           fi
           npx cap sync android
+          chmod +x android/gradlew || true
 
-          # Detect compileSdkVersion from Capacitor variables.gradle (no deprecated 'tools' package)
+          echo "=== android/variables.gradle ==="
+          cat android/variables.gradle 2>/dev/null || true
+
+          # Always point Gradle explicitly to the runner's Android SDK
+          echo "sdk.dir=$ANDROID_HOME" > android/local.properties
+
+          # Detect compileSdkVersion from Capacitor variables.gradle or app/build.gradle
           COMPILE_SDK=$(grep -Eo "compileSdkVersion\s*=\s*[0-9]+" android/variables.gradle 2>/dev/null | grep -Eo "[0-9]+" | head -n 1 || true)
-          COMPILE_SDK="${COMPILE_SDK:-35}"
-          echo "Ensuring Android SDK platform ${COMPILE_SDK} & build-tools..."
+          if [ -z "$COMPILE_SDK" ]; then
+            COMPILE_SDK=$(grep -Eo "compileSdk\s*=?\s*[0-9]+" android/app/build.gradle 2>/dev/null | grep -Eo "[0-9]+" | head -n 1 || true)
+          fi
+          COMPILE_SDK="${COMPILE_SDK:-37}"
+          echo "Detected compileSdkVersion: ${COMPILE_SDK}"
+
           yes | sdkmanager --licenses >/dev/null 2>&1 || true
-          sdkmanager "platform-tools" "platforms;android-${COMPILE_SDK}" "build-tools;${COMPILE_SDK}.0.0" || \
-            sdkmanager "platform-tools" "platforms;android-${COMPILE_SDK}"
+
+          # Android API 37+ uses 'platforms;android-37.0' instead of 'platforms;android-37'
+          SDK_LIST=$(sdkmanager --list 2>/dev/null || true)
+          PLATFORM_PKG=""
+          for candidate in "platforms;android-${COMPILE_SDK}" "platforms;android-${COMPILE_SDK}.0"; do
+            if grep -qE "^[[:space:]]*${candidate}([[:space:]|]|$)" <<< "$SDK_LIST"; then
+              PLATFORM_PKG="$candidate"
+              break
+            fi
+          done
+
+          if [ -z "$PLATFORM_PKG" ]; then
+            PLATFORM_PKG=$(echo "$SDK_LIST" | grep -Eo "platforms;android-${COMPILE_SDK}\.[0-9]+" | sort -V | tail -n 1 || true)
+          fi
+
+          if [ -z "$PLATFORM_PKG" ]; then
+            SDK_LIST_BETA=$(sdkmanager --list --channel=1 2>/dev/null || true)
+            PLATFORM_PKG=$(echo "$SDK_LIST_BETA" | grep -Eo "platforms;android-${COMPILE_SDK}(\.[0-9]+)?" | sort -V | tail -n 1 || true)
+          fi
+
+          if [ -z "$PLATFORM_PKG" ]; then
+            echo "::error::Tidak menemukan paket SDK untuk android-${COMPILE_SDK}."
+            echo "=== Paket platforms tersedia ==="
+            echo "$SDK_LIST" | grep -Eo "platforms;android-[0-9]+(\.[0-9]+)?" | sort -uV | tail -n 20 || true
+            exit 1
+          fi
+
+          BUILD_TOOLS_PKG=$(echo "$SDK_LIST" | grep -Eo "build-tools;${COMPILE_SDK}\.[0-9]+\.[0-9]+" | sort -V | tail -n 1 || true)
+          echo "Installing platform-tools, ${PLATFORM_PKG}${BUILD_TOOLS_PKG:+, $BUILD_TOOLS_PKG}..."
+
+          PACKAGES=("platform-tools" "$PLATFORM_PKG")
+          if [ -n "$BUILD_TOOLS_PKG" ]; then
+            PACKAGES+=("$BUILD_TOOLS_PKG")
+          fi
+          sdkmanager --channel=1 "${PACKAGES[@]}" || sdkmanager "${PACKAGES[@]}"
+
+          # Create compatibility symlink if installed as android-37.0 and tools expect android-37
+          if [ -d "$ANDROID_HOME/platforms/android-${COMPILE_SDK}.0" ] && [ ! -e "$ANDROID_HOME/platforms/android-${COMPILE_SDK}" ]; then
+            ln -s "$ANDROID_HOME/platforms/android-${COMPILE_SDK}.0" "$ANDROID_HOME/platforms/android-${COMPILE_SDK}"
+            echo "Created symlink: platforms/android-${COMPILE_SDK} -> platforms/android-${COMPILE_SDK}.0"
+          fi
+
+          echo "=== Installed Android platforms ==="
+          ls -la "$ANDROID_HOME/platforms" || true
+          echo "=== Installed Android build-tools ==="
+          ls -la "$ANDROID_HOME/build-tools" || true
 
       - name: Generate Android icons & splash screens from resources
         run: |
@@ -143,11 +198,16 @@ jobs:
             exit 1
           fi
 
-          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE_PATH"
+          if [ ! -s "$KEYSTORE_PATH" ]; then
+            echo "::error::Gagal mendekode ANDROID_KEYSTORE_BASE64 atau file keystore kosong."
+            exit 1
+          fi
+
           echo "Memverifikasi isi keystore..."
-          CERT_INFO=$(keytool -list -v -keystore "$KEYSTORE_PATH" -alias "$KEY_ALIAS" -storepass "$ANDROID_KEYSTORE_PASSWORD" | head -n 20)
-          echo "$CERT_INFO"
-          if ! echo "$CERT_INFO" | grep -q "CN=AED STUDIO CREATIVE"; then
+          FULL_CERT=$(keytool -list -v -keystore "$KEYSTORE_PATH" -alias "$KEY_ALIAS" -storepass "$ANDROID_KEYSTORE_PASSWORD")
+          printf '%s\n' "$FULL_CERT" | head -n 20
+          if ! grep -q "CN=AED STUDIO CREATIVE" <<< "$FULL_CERT"; then
             echo "::warning::Pastikan sertifikat alias AED memiliki DN: $KEY_DNAME"
           fi
 
@@ -158,61 +218,93 @@ jobs:
         run: |
           python3 - <<'EOF'
           import os
+          import re
           from pathlib import Path
 
           gradle_path = Path("android/app/build.gradle")
+          if not gradle_path.exists():
+              raise SystemExit(f"ERROR: {gradle_path} tidak ditemukan!")
+
           content = gradle_path.read_text(encoding="utf-8")
+
+          # AGP 9 removed legacy proguard-android.txt; upgrade defensively if present
+          content = content.replace("proguard-android.txt", "proguard-android-optimize.txt")
 
           store_pw = os.environ["ANDROID_KEYSTORE_PASSWORD"]
           key_pw = os.environ.get("ANDROID_KEY_PASSWORD") or store_pw
 
-          # Escape quotes/backslashes safely for Groovy string literals
+          # Escape quotes/backslashes/dollar signs safely for Groovy double-quoted strings
           def esc(val: str) -> str:
               return val.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$")
 
-          signing_block = f"""    signingConfigs {{
-                  release {{
-                      storeFile file("saskatv-release.jks")
-                      storePassword "{esc(store_pw)}"
-                      keyAlias "AED"
-                      keyPassword "{esc(key_pw)}"
-                      v1SigningEnabled true
-                      v2SigningEnabled true
-                  }}
-              }}"""
+          # Step 1: Inject signingConfig inside buildTypes { release { ... } } BEFORE inserting signingConfigs
+          if "signingConfig signingConfigs.release" not in content:
+              pattern = re.compile(r"(buildTypes\s*\{[\s\S]*?\brelease\s*\{)")
+              if not pattern.search(content):
+                  raise SystemExit("ERROR: Blok buildTypes { release { ... } } tidak ditemukan di android/app/build.gradle")
+              content = pattern.sub(r"\1\n            signingConfig signingConfigs.release", content, count=1)
+
+          # Step 2: Insert signingConfigs block directly above buildTypes {
+          signing_block = (
+              "    signingConfigs {\n"
+              "        release {\n"
+              '            storeFile file("saskatv-release.jks")\n'
+              f'            storePassword "{esc(store_pw)}"\n'
+              '            keyAlias "AED"\n'
+              f'            keyPassword "{esc(key_pw)}"\n'
+              "            enableV1Signing true\n"
+              "            enableV2Signing true\n"
+              "        }\n"
+              "    }"
+          )
 
           if "signingConfigs {" not in content:
-              content = content.replace("    buildTypes {", f"{signing_block}\n\n    buildTypes {{", 1)
+              bt_pattern = re.compile(r"^[ \t]*buildTypes\s*\{", re.MULTILINE)
+              if not bt_pattern.search(content):
+                  raise SystemExit("ERROR: Blok buildTypes { tidak ditemukan di android/app/build.gradle")
+              content = bt_pattern.sub(lambda m: f"{signing_block}\n\n{m.group(0)}", content, count=1)
 
-          if "signingConfig signingConfigs.release" not in content:
-              content = content.replace(
-                  "release {",
-                  "release {\n            signingConfig signingConfigs.release",
-                  1,
-              )
+          # Sanity verification (without printing secrets)
+          bt_index = content.find("buildTypes")
+          sc_ref_index = content.find("signingConfig signingConfigs.release")
+          assert bt_index != -1 and sc_ref_index > bt_index, (
+              "ERROR: signingConfig signingConfigs.release harus berada di dalam buildTypes.release!"
+          )
 
           gradle_path.write_text(content, encoding="utf-8")
+          print("Berhasil mengonfigurasi signingConfigs.release dan buildTypes.release (alias AED, v1+v2).")
           EOF
 
       - name: Build signed Release APK with Gradle
         working-directory: android
-        run: ./gradlew assembleRelease --no-daemon
+        run: ./gradlew assembleRelease --no-daemon --stacktrace
 
       - name: Verify APK signature and META-INF/AED.SF & META-INF/AED.RSA
         run: |
           APK_FILE="android/app/build/outputs/apk/release/app-release.apk"
           if [ ! -f "$APK_FILE" ]; then
             echo "::error::APK release tidak ditemukan di $APK_FILE"
+            find android/app/build/outputs/apk -maxdepth 3 2>/dev/null || true
             exit 1
           fi
 
           echo "=== Daftar File META-INF Tanda Tangan ==="
-          unzip -l "$APK_FILE" | grep -E "META-INF/AED\.(SF|RSA)" || {
-            echo "::error::META-INF/AED.SF atau META-INF/AED.RSA tidak ditemukan!"
+          APK_ENTRIES=$(unzip -l "$APK_FILE")
+          printf '%s\n' "$APK_ENTRIES" | grep -E "META-INF/AED\.(SF|RSA)" || true
+          if ! grep -q "META-INF/AED.SF" <<< "$APK_ENTRIES"; then
+            echo "::error::META-INF/AED.SF tidak ditemukan di dalam APK!"
             exit 1
-          }
+          fi
+          if ! grep -q "META-INF/AED.RSA" <<< "$APK_ENTRIES"; then
+            echo "::error::META-INF/AED.RSA tidak ditemukan di dalam APK!"
+            exit 1
+          fi
 
-          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1 || true)
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner tidak ditemukan di $ANDROID_HOME/build-tools"
+            exit 1
+          fi
           echo "=== Verifikasi apksigner ==="
           "$APKSIGNER" verify --verbose --print-certs "$APK_FILE"
 
