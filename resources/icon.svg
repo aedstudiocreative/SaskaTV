@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <radialGradient id="bgGlow" cx="50%" cy="42%" r="60%">
+      <stop offset="0%" stop-color="#2A1118" />
+      <stop offset="55%" stop-color="#11151D" />
+      <stop offset="100%" stop-color="#090B0F" />
+    </radialGradient>
+    <linearGradient id="accentGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F43F5E" />
+      <stop offset="100%" stop-color="#BE123C" />
+    </linearGradient>
+    <linearGradient id="frameGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.06" />
+    </linearGradient>
+  </defs>
+
+  <!-- Deep Obsidian Base -->
+  <rect width="1024" height="1024" fill="url(#bgGlow)" />
+
+  <!-- Subtle Broadcast Ring -->
+  <circle cx="512" cy="482" r="350" fill="none" stroke="#E11D48" stroke-opacity="0.16" stroke-width="6" />
+
+  <!-- Modern TV Screen Emblem -->
+  <rect x="212" y="266" width="600" height="410" rx="84" fill="#141923" stroke="url(#frameGrad)" stroke-width="14" />
+
+  <!-- TV Stand Base -->
+  <rect x="412" y="716" width="200" height="28" rx="14" fill="#F8FAFC" fill-opacity="0.85" />
+  <rect x="478" y="676" width="68" height="48" fill="#1E2532" />
+
+  <!-- Crimson Play Signal Inside Screen -->
+  <circle cx="512" cy="471" r="126" fill="url(#accentGrad)" />
+  <path d="M472 406 L584 471 L472 536 Z" fill="#FFFFFF" />
+
+  <!-- Minimal Signal Waves Top Right -->
+  <path d="M736 226 A92 92 0 0 1 828 318" fill="none" stroke="#F43F5E" stroke-width="16" stroke-linecap="round" />
+  <path d="M736 168 A150 150 0 0 1 886 318" fill="none" stroke="#F43F5E" stroke-opacity="0.48" stroke-width="16" stroke-linecap="round" />
+</svg>

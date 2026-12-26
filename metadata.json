@@ -1,0 +1,6 @@
+{
+  "name": "SaskaTV",
+  "description": "Aplikasi nonton TV live Indonesia dan internasional dengan dukungan HLS, DASH ClearKey, kategori saluran, favorit, dan riwayat tontonan.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
