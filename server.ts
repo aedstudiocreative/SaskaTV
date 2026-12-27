@@ -316,6 +316,8 @@ async function startServer(): Promise<void> {
       if (st.lastcheckok === 0) continue;
       const streamUrl = (st.url_resolved || st.url || '').trim();
       if (!streamUrl.startsWith('https://') && !streamUrl.startsWith('http://')) continue;
+      // Skip playlist wrapper files that HTML5 audio cannot stream directly
+      if (/\.(pls|m3u|asx|xspf)(\?|$)/i.test(streamUrl)) continue;
       if (seenUrls.has(streamUrl)) continue;
       seenUrls.add(streamUrl);
 
@@ -406,6 +408,15 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      const start = text.trimStart().slice(0, 64).toLowerCase();
+      if (start.startsWith('<!doctype') || start.startsWith('<html')) {
+        res.status(422).json({
+          error:
+            'URL tersebut mengembalikan halaman web (HTML), bukan file playlist M3U. Gunakan tautan raw/langsung ke file .m3u atau .m3u8.',
+        });
+        return;
+      }
+
       const parsed = parseM3U(text, 'custom');
       if (parsed.channels.length === 0) {
         res.status(422).json({ error: 'Tidak ada saluran valid ditemukan di playlist ini.' });
@@ -413,6 +424,10 @@ async function startServer(): Promise<void> {
       }
       res.json(parsed);
     } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        res.status(504).json({ error: 'Waktu tunggu habis saat mengunduh playlist dari URL tersebut.' });
+        return;
+      }
       const message = err instanceof Error ? err.message : 'Gagal memuat playlist.';
       res.status(400).json({ error: message });
     } finally {

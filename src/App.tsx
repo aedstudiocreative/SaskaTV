@@ -225,8 +225,14 @@ export default function App() {
       ) {
         return false;
       }
-      if (streamFilter !== 'all' && ch.streamType !== streamFilter) {
-        return false;
+      if (streamFilter !== 'all') {
+        if (streamFilter === 'audio') {
+          if (ch.streamType !== 'audio' && !/radio/i.test(ch.group)) {
+            return false;
+          }
+        } else if (ch.streamType !== streamFilter) {
+          return false;
+        }
       }
       if (q) {
         const numStr = String(ch.number);
@@ -337,19 +343,126 @@ export default function App() {
   }, []);
 
   const handleImportUrl = useCallback(async (url: string, name: string) => {
-    const res = await fetch('/api/playlist-fetch', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url }),
-    });
-    const data = (await res.json()) as { error?: string; channels?: Channel[] };
-    if (!res.ok) {
-      throw new Error(data.error || 'Gagal mengunduh playlist dari URL tersebut.');
+    const cleanUrl = url.trim();
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(cleanUrl);
+    } catch {
+      throw new Error('Format URL tidak valid. Pastikan diawali http:// atau https://');
     }
-    // Re-fetch raw text? Actually fetch directly from server or store URL fallback:
-    // For clean persistence across reloads, reconstruct minimal M3U text from parsed channels
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      throw new Error('Hanya URL dengan protokol http:// atau https:// yang didukung.');
+    }
+
+    const isHtmlText = (text: string): boolean => {
+      const start = text.trimStart().slice(0, 64).toLowerCase();
+      return start.startsWith('<!doctype') || start.startsWith('<html') || start.startsWith('<!--');
+    };
+
+    let channels: Channel[] | null = null;
+
+    // 1. Try local Express backend endpoint first (bypasses browser CORS in server mode)
+    let apiUnavailable = false;
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 16000);
+      let res: Response;
+      try {
+        res = await fetch('/api/playlist-fetch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: cleanUrl }),
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timeout);
+      }
+
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      const bodyText = await res.text();
+      const looksJson =
+        contentType.includes('application/json') ||
+        bodyText.trimStart().startsWith('{');
+
+      if (!looksJson || isHtmlText(bodyText) || res.status === 404 || res.status === 405 || res.status === 501) {
+        // Static hosting (GitHub Pages / Capacitor APK) returns index.html/404.html instead of API JSON
+        apiUnavailable = true;
+      } else {
+        let data: { error?: string; channels?: Channel[] } | null = null;
+        try {
+          data = JSON.parse(bodyText) as { error?: string; channels?: Channel[] };
+        } catch {
+          apiUnavailable = true;
+        }
+        if (data) {
+          if (!res.ok) {
+            throw new Error(data.error || `Gagal mengunduh playlist (HTTP ${res.status}).`);
+          }
+          if (!Array.isArray(data.channels) || data.channels.length === 0) {
+            throw new Error('Tidak ada saluran valid ditemukan di playlist ini.');
+          }
+          channels = data.channels;
+        }
+      }
+    } catch (err) {
+      if (err instanceof Error && !apiUnavailable) {
+        // Distinguish real API validation/upstream errors from network/abort unavailability
+        const isNetworkErr = err.name === 'TypeError' || err.name === 'AbortError';
+        if (!isNetworkErr) {
+          throw err;
+        }
+        apiUnavailable = true;
+      }
+    }
+
+    // 2. Fallback: direct client-side fetch (for GitHub Pages / standalone Android APK)
+    if (!channels && apiUnavailable) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 15000);
+      let directRes: Response;
+      try {
+        directRes = await fetch(cleanUrl, {
+          method: 'GET',
+          signal: controller.signal,
+        });
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') {
+          throw new Error('Waktu tunggu habis saat mengunduh playlist dari URL tersebut.');
+        }
+        throw new Error(
+          'Tidak dapat mengakses URL playlist langsung (diblokir CORS atau jaringan). Gunakan tab "Unggah File" atau "Tempel M3U".'
+        );
+      } finally {
+        clearTimeout(timeout);
+      }
+
+      if (!directRes.ok) {
+        throw new Error(`Gagal mengunduh playlist (HTTP ${directRes.status}).`);
+      }
+
+      const text = await directRes.text();
+      if (text.length > 6 * 1024 * 1024) {
+        throw new Error('Ukuran file playlist melebihi batas 6 MB.');
+      }
+      if (isHtmlText(text)) {
+        throw new Error(
+          'URL tersebut mengembalikan halaman web (HTML), bukan file playlist M3U. Pastikan gunakan tautan raw/langsung ke file .m3u atau .m3u8.'
+        );
+      }
+
+      const parsed = parseM3U(text, 'custom');
+      if (parsed.channels.length === 0) {
+        throw new Error('Tidak ada saluran valid ditemukan di playlist ini.');
+      }
+      channels = parsed.channels;
+    }
+
+    if (!channels || channels.length === 0) {
+      throw new Error('Gagal memuat playlist dari URL tersebut.');
+    }
+
     const lines = ['#EXTM3U'];
-    for (const ch of data.channels || []) {
+    for (const ch of channels) {
       const logoAttr = ch.logo ? ` tvg-logo="${ch.logo}"` : '';
       lines.push(`#EXTINF:-1 group-title="${ch.group}"${logoAttr},${ch.name}`);
       if (ch.headers) {
@@ -413,24 +526,24 @@ export default function App() {
       // Try local Express endpoint first (web server mode)
       try {
         const res = await fetch('/api/radio/indonesia?refresh=1&limit=100');
-        if (res.ok) {
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (res.ok && ct.includes('application/json')) {
           const data = (await res.json()) as { channels?: Channel[] };
           if (Array.isArray(data.channels) && data.channels.length > 0) {
             scanned = data.channels;
           }
         }
       } catch {
-        // Fallback to direct Radio Browser API (e.g., standalone Android APK)
+        // Fallback to direct Radio Browser API (e.g., standalone Android APK / GitHub Pages)
       }
 
       if (!scanned) {
-        const directRes = await fetch(
-          'https://de1.api.radio-browser.info/json/stations/search?countrycode=ID&hidebroken=true&order=clickcount&reverse=true&limit=100'
-        );
-        if (!directRes.ok) {
-          throw new Error('Gagal memindai stasiun radio Indonesia.');
-        }
-        const rawList = (await directRes.json()) as Array<{
+        const mirrors = [
+          'https://de1.api.radio-browser.info',
+          'https://at1.api.radio-browser.info',
+          'https://nl1.api.radio-browser.info',
+        ];
+        type RawRadio = {
           stationuuid?: string;
           name?: string;
           url?: string;
@@ -440,13 +553,39 @@ export default function App() {
           codec?: string;
           bitrate?: number;
           lastcheckok?: number;
-        }>;
+        };
+        let rawList: RawRadio[] | null = null;
+        for (const mirror of mirrors) {
+          try {
+            const directRes = await fetch(
+              `${mirror}/json/stations/search?countrycode=ID&hidebroken=true&order=clickcount&reverse=true&limit=100`
+            );
+            if (directRes.ok) {
+              const ct = (directRes.headers.get('content-type') || '').toLowerCase();
+              if (ct.includes('application/json')) {
+                const json = (await directRes.json()) as unknown;
+                if (Array.isArray(json) && json.length > 0) {
+                  rawList = json as RawRadio[];
+                  break;
+                }
+              }
+            }
+          } catch {
+            // Try next mirror
+          }
+        }
+        if (!rawList) {
+          throw new Error('Gagal memindai stasiun radio Indonesia.');
+        }
+
         const seen = new Set<string>();
         scanned = [];
         for (const st of rawList) {
           if (st.lastcheckok === 0) continue;
           const streamUrl = (st.url_resolved || st.url || '').trim();
           if (!streamUrl.startsWith('https://') && !streamUrl.startsWith('http://')) continue;
+          // Skip playlist wrapper files that HTML5 audio cannot play directly
+          if (/\.(pls|m3u|asx|xspf)(\?|$)/i.test(streamUrl)) continue;
           if (seen.has(streamUrl)) continue;
           seen.add(streamUrl);
           const rawName = (st.name || '').trim().replace(/\s+/g, ' ');
@@ -474,7 +613,7 @@ export default function App() {
                 : st.codec?.toUpperCase() || undefined,
             hasDrm: false,
             isHttp: streamUrl.startsWith('http://'),
-            needsProxy: streamUrl.startsWith('http://'),
+            needsProxy: false,
             source: 'custom',
           });
         }
@@ -597,9 +736,40 @@ export default function App() {
           <button
             type="button"
             onClick={() => setView('live')}
-            className="font-display text-xl font-extrabold tracking-tight text-white whitespace-nowrap shrink-0 cursor-pointer"
+            className="relative inline-flex items-center gap-2.5 whitespace-nowrap shrink-0 cursor-pointer group pr-2"
+            aria-label="SaskaTV Beranda"
           >
-            Saska<span className="text-[#E11D48]">TV</span>
+            <span className="relative flex h-8 w-8 items-center justify-center shrink-0">
+              <span className="saskatv-logo-sheen flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-[#F43F5E] via-[#E11D48] to-[#9F1239] border border-white/25">
+                <Tv className="h-4 w-4 text-white drop-shadow-[0_1px_2px_rgba(0,0,0,0.45)]" />
+              </span>
+              <svg
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+                className="saskatv-sparkle -top-1.5 -right-1.5 h-3.5 w-3.5"
+              >
+                <path fill="currentColor" d="M12 0L14.6 9.4L24 12L14.6 14.6L12 24L9.4 14.6L0 12L9.4 9.4Z" />
+              </svg>
+            </span>
+
+            <span className="relative font-display text-xl font-extrabold tracking-tight">
+              <span className="saskatv-shimmer-saska">Saska</span>
+              <span className="saskatv-shimmer-tv">TV</span>
+              <svg
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+                className="saskatv-sparkle saskatv-sparkle-delay-1 -top-1 -right-2.5 h-3 w-3"
+              >
+                <path fill="currentColor" d="M12 0L14.6 9.4L24 12L14.6 14.6L12 24L9.4 14.6L0 12L9.4 9.4Z" />
+              </svg>
+              <svg
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+                className="saskatv-sparkle saskatv-sparkle-delay-2 -bottom-0.5 left-9 h-2.5 w-2.5"
+              >
+                <path fill="currentColor" d="M12 0L14.6 9.4L24 12L14.6 14.6L12 24L9.4 14.6L0 12L9.4 9.4Z" />
+              </svg>
+            </span>
           </button>
 
           <button

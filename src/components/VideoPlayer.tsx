@@ -87,24 +87,36 @@ export function VideoPlayer({
 }: VideoPlayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const shakaRef = useRef<any>(null);
   const hideTimerRef = useRef<number | null>(null);
-  const autoRetriedProxyRef = useRef(false);
+  const triedProxyRef = useRef(false);
+  const triedDirectRef = useRef(false);
 
   const [status, setStatus] = useState<PlayerStatus>('idle');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [usingProxy, setUsingProxy] = useState(false);
-  const [forceProxyOnce, setForceProxyOnce] = useState(false);
+  const [connectionOverride, setConnectionOverride] = useState<'proxy' | 'direct' | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [qualities, setQualities] = useState<QualityOption[]>([]);
   const [selectedQuality, setSelectedQuality] = useState<number>(-1);
   const [activeResolution, setActiveResolution] = useState<string | null>(null);
+  const [hasVideoFrame, setHasVideoFrame] = useState(false);
   const [audioBars, setAudioBars] = useState<number[]>([28, 52, 36, 70, 44, 62, 34, 58, 40]);
   const [copiedUrl, setCopiedUrl] = useState(false);
+
+  const isAudioStream = channel?.streamType === 'audio';
+  const isRadioGroup = Boolean(
+    channel && (isAudioStream || /radio/i.test(channel.group))
+  );
+
+  const getActiveMediaEl = useCallback((): HTMLMediaElement | null => {
+    return isAudioStream ? audioRef.current : videoRef.current;
+  }, [isAudioStream]);
 
   const scheduleHideControls = useCallback(() => {
     setControlsVisible(true);
@@ -128,27 +140,32 @@ export function VideoPlayer({
 
   // Subtle animated bars only when radio audio is actively playing
   useEffect(() => {
-    if (channel?.streamType !== 'audio' || status !== 'playing') return;
+    if (!isRadioGroup || status !== 'playing') return;
     const timer = window.setInterval(() => {
       setAudioBars((prev) =>
         prev.map((_, idx) => 22 + Math.round(((Math.sin(Date.now() / 220 + idx * 1.1) + 1) / 2) * 66))
       );
     }, 180);
     return () => window.clearInterval(timer);
-  }, [channel?.streamType, status]);
+  }, [isRadioGroup, status]);
 
-  // Keep video volume & mute synced (including when <video> mounts after channel loads)
+  // Keep active media volume & mute synced (both video & dedicated radio audio)
   useEffect(() => {
-    const el = videoRef.current;
-    if (!el) return;
-    el.volume = Math.max(0, Math.min(1, volume));
-    el.muted = muted || volume === 0;
+    const clamped = Math.max(0, Math.min(1, volume));
+    const shouldMute = muted || clamped === 0;
+    for (const el of [videoRef.current, audioRef.current]) {
+      if (!el) continue;
+      el.volume = clamped;
+      el.muted = shouldMute;
+    }
   }, [volume, muted, channel?.id, status]);
 
-  // Reset per-channel retry state when channel or reload changes
+  // Reset per-channel retry state when channel, reload, or mode changes
   useEffect(() => {
-    autoRetriedProxyRef.current = false;
-    setForceProxyOnce(false);
+    triedProxyRef.current = false;
+    triedDirectRef.current = false;
+    setConnectionOverride(null);
+    setHasVideoFrame(false);
     setSettingsOpen(false);
   }, [channel?.id, reloadToken, connectionMode]);
 
@@ -171,9 +188,31 @@ export function VideoPlayer({
     }
   }, []);
 
+  const attemptAutoFallback = useCallback(
+    (currentlyUsingProxy: boolean, reason: string): boolean => {
+      if (connectionMode === 'auto') {
+        if (!currentlyUsingProxy && !triedProxyRef.current) {
+          triedProxyRef.current = true;
+          setConnectionOverride('proxy');
+          return true;
+        }
+        if (currentlyUsingProxy && !triedDirectRef.current) {
+          triedDirectRef.current = true;
+          setConnectionOverride('direct');
+          return true;
+        }
+      }
+      setStatus('error');
+      setErrorMessage(reason);
+      return false;
+    },
+    [connectionMode]
+  );
+
   useEffect(() => {
     const video = videoRef.current;
-    if (!video || !channel) {
+    const audio = audioRef.current;
+    if (!channel || (channel.streamType === 'audio' ? !audio : !video)) {
       setStatus('idle');
       return;
     }
@@ -181,9 +220,18 @@ export function VideoPlayer({
     let cancelled = false;
 
     const shouldUseProxy =
-      forceProxyOnce ||
-      connectionMode === 'proxy' ||
-      (connectionMode === 'auto' && channel.needsProxy);
+      connectionOverride === 'proxy'
+        ? true
+        : connectionOverride === 'direct'
+          ? false
+          : connectionMode === 'proxy' ||
+            (connectionMode === 'auto' && channel.needsProxy);
+
+    if (shouldUseProxy) {
+      triedProxyRef.current = true;
+    } else {
+      triedDirectRef.current = true;
+    }
 
     setUsingProxy(shouldUseProxy);
     setStatus('loading');
@@ -191,35 +239,36 @@ export function VideoPlayer({
     setQualities([]);
     setSelectedQuality(-1);
     setActiveResolution(null);
+    setHasVideoFrame(false);
 
     const startPlayback = async () => {
       await destroyEngines();
       if (cancelled) return;
 
-      video.removeAttribute('src');
-      video.load();
+      // Clean & pause inactive media element so two streams never overlap
+      if (video) {
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+      }
+      if (audio) {
+        audio.pause();
+        audio.removeAttribute('src');
+        audio.load();
+      }
 
       const resolvedUrl = shouldUseProxy
         ? buildProxyUrl(channel.url, channel.id)
         : channel.url;
 
       const tryAutoProxyFallback = (reason: string) => {
-        if (
-          connectionMode === 'auto' &&
-          !shouldUseProxy &&
-          !autoRetriedProxyRef.current
-        ) {
-          autoRetriedProxyRef.current = true;
-          setForceProxyOnce(true);
-          return true;
-        }
-        setStatus('error');
-        setErrorMessage(reason);
-        return false;
+        return attemptAutoFallback(shouldUseProxy, reason);
       };
 
-      const safePlay = () => {
-        video.play().catch((err: unknown) => {
+      const safePlay = (el: HTMLMediaElement) => {
+        el.volume = Math.max(0, Math.min(1, volume));
+        el.muted = muted || volume === 0;
+        el.play().catch((err: unknown) => {
           if (cancelled) return;
           // Autoplay blocked with sound: allow user to click play
           if (err instanceof DOMException && err.name === 'NotAllowedError') {
@@ -227,6 +276,16 @@ export function VideoPlayer({
           }
         });
       };
+
+      // Handle live radio audio streams via dedicated <audio> element
+      if (channel.streamType === 'audio' && audio) {
+        audio.src = resolvedUrl;
+        audio.load();
+        safePlay(audio);
+        return;
+      }
+
+      if (!video) return;
 
       // Handle DASH (.mpd) with Shaka Player + ClearKey DRM
       if (channel.streamType === 'dash') {
@@ -307,7 +366,7 @@ export function VideoPlayer({
           parsedQualities.sort((a, b) => b.id - a.id);
           setQualities(parsedQualities);
 
-          safePlay();
+          safePlay(video);
         } catch {
           if (cancelled) return;
           tryAutoProxyFallback(
@@ -352,7 +411,7 @@ export function VideoPlayer({
               return hb - ha;
             });
             setQualities(list);
-            safePlay();
+            safePlay(video);
           });
 
           hls.on(Hls.Events.LEVEL_SWITCHED, (_evt, data) => {
@@ -383,14 +442,14 @@ export function VideoPlayer({
 
         if (video.canPlayType('application/vnd.apple.mpegurl')) {
           video.src = resolvedUrl;
-          safePlay();
+          safePlay(video);
           return;
         }
       }
 
-      // Direct fallback for audio radio streams / MP4 / other
+      // Direct fallback for MP4 / other video streams
       video.src = resolvedUrl;
-      safePlay();
+      safePlay(video);
     };
 
     void startPlayback();
@@ -399,7 +458,7 @@ export function VideoPlayer({
       cancelled = true;
       void destroyEngines();
     };
-  }, [channel, connectionMode, forceProxyOnce, reloadToken, destroyEngines]);
+  }, [channel, connectionMode, connectionOverride, reloadToken, destroyEngines, attemptAutoFallback]);
 
   const handleSelectQuality = (id: number) => {
     setSelectedQuality(id);
@@ -422,7 +481,7 @@ export function VideoPlayer({
   };
 
   const togglePlayPause = () => {
-    const el = videoRef.current;
+    const el = getActiveMediaEl();
     if (!el) return;
     if (el.paused) {
       el.play().catch(() => {
@@ -446,7 +505,7 @@ export function VideoPlayer({
 
   const handleSpeakerClick = (e: React.MouseEvent<HTMLButtonElement>) => {
     e.stopPropagation();
-    const el = videoRef.current;
+    const el = getActiveMediaEl();
     const isCurrentlyMuted = muted || volume === 0;
 
     if (isCurrentlyMuted) {
@@ -455,17 +514,19 @@ export function VideoPlayer({
         onVolumeChange(restoredVol);
       }
       onSetMuted(false);
-      if (el) {
-        el.volume = restoredVol;
-        el.muted = false;
-        if (el.paused && status === 'paused') {
-          el.play().catch(() => {});
-        }
+      for (const media of [videoRef.current, audioRef.current]) {
+        if (!media) continue;
+        media.volume = restoredVol;
+        media.muted = false;
+      }
+      if (el && el.paused && status === 'paused') {
+        el.play().catch(() => {});
       }
     } else {
       onSetMuted(true);
-      if (el) {
-        el.muted = true;
+      for (const media of [videoRef.current, audioRef.current]) {
+        if (!media) continue;
+        media.muted = true;
       }
     }
     scheduleHideControls();
@@ -474,10 +535,10 @@ export function VideoPlayer({
   const handleSliderVolumeChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     e.stopPropagation();
     const nextVol = Math.max(0, Math.min(1, Number(e.target.value)));
-    const el = videoRef.current;
-    if (el) {
-      el.volume = nextVol;
-      el.muted = nextVol === 0;
+    for (const media of [videoRef.current, audioRef.current]) {
+      if (!media) continue;
+      media.volume = nextVol;
+      media.muted = nextVol === 0;
     }
     onVolumeChange(nextVol);
     onSetMuted(nextVol === 0);
@@ -521,6 +582,41 @@ export function VideoPlayer({
         }}
         className="group relative aspect-video w-full overflow-hidden rounded-xl bg-black border border-white/10 select-none"
       >
+        {/* Dedicated Audio element for live radio streams */}
+        <audio
+          ref={audioRef}
+          preload="auto"
+          muted={muted || volume === 0}
+          onCanPlay={() => {
+            if (isAudioStream && status === 'loading') {
+              setStatus('playing');
+            }
+          }}
+          onPlaying={() => {
+            if (!isAudioStream) return;
+            setStatus('playing');
+            setErrorMessage(null);
+          }}
+          onPause={() => {
+            if (!isAudioStream) return;
+            if (status !== 'error' && status !== 'loading') setStatus('paused');
+          }}
+          onWaiting={() => {
+            if (!isAudioStream) return;
+            if (status === 'playing') setStatus('loading');
+          }}
+          onError={(e) => {
+            if (!isAudioStream) return;
+            // Ignore empty src errors fired during teardown/channel switch
+            if (!e.currentTarget.getAttribute('src')) return;
+            attemptAutoFallback(
+              usingProxy,
+              'Stasiun radio sedang offline, berpindah server, atau diblokir oleh jaringan ini.'
+            );
+          }}
+          className="hidden"
+        />
+
         <video
           ref={videoRef}
           playsInline
@@ -528,31 +624,35 @@ export function VideoPlayer({
           onClick={togglePlayPause}
           onDoubleClick={toggleFullscreen}
           onPlaying={() => {
+            if (isAudioStream) return;
             setStatus('playing');
             setErrorMessage(null);
+            if (videoRef.current?.videoWidth) {
+              setHasVideoFrame(true);
+            }
             if (videoRef.current?.videoHeight && !activeResolution) {
               setActiveResolution(`${videoRef.current.videoHeight}p`);
             }
           }}
+          onLoadedData={() => {
+            if (isAudioStream) return;
+            if (videoRef.current?.videoWidth) {
+              setHasVideoFrame(true);
+            }
+          }}
           onPause={() => {
+            if (isAudioStream) return;
             if (status !== 'error' && status !== 'loading') setStatus('paused');
           }}
           onWaiting={() => {
+            if (isAudioStream) return;
             if (status === 'playing') setStatus('loading');
           }}
-          onError={() => {
-            if (channel.streamType === 'hls' || channel.streamType === 'dash') return;
-            if (
-              connectionMode === 'auto' &&
-              !usingProxy &&
-              !autoRetriedProxyRef.current
-            ) {
-              autoRetriedProxyRef.current = true;
-              setForceProxyOnce(true);
-              return;
-            }
-            setStatus('error');
-            setErrorMessage(
+          onError={(e) => {
+            if (isAudioStream || channel.streamType === 'hls' || channel.streamType === 'dash') return;
+            if (!e.currentTarget.getAttribute('src')) return;
+            attemptAutoFallback(
+              usingProxy,
               channel.streamType === 'ts'
                 ? 'Format siaran MPEG-TS (.ts) tidak didukung langsung oleh browser ini.'
                 : 'Gagal memutar aliran siaran. Server mungkin offline atau tidak mendukung browser.'
@@ -561,19 +661,25 @@ export function VideoPlayer({
           className="h-full w-full object-contain bg-black cursor-pointer"
         />
 
-        {/* Radio Audio Studio Backdrop */}
-        {channel.streamType === 'audio' && status !== 'error' && (
+        {/* Radio Audio Studio Backdrop (also shown for audio-only HLS radio streams) */}
+        {(isAudioStream || (isRadioGroup && !hasVideoFrame)) && status !== 'error' && (
           <div
             onClick={togglePlayPause}
-            className="absolute inset-0 flex flex-col items-center justify-center gap-5 bg-gradient-to-br from-[#141923] via-[#0D1017] to-[#1A0D12] cursor-pointer"
+            className="absolute inset-0 flex flex-col items-center justify-center gap-5 bg-gradient-to-br from-[#141923] via-[#0D1017] to-[#1A0D12] cursor-pointer px-4"
           >
-            <div className="flex items-center gap-4">
+            <div className="flex items-center gap-4 max-w-full">
               <ChannelLogo name={channel.name} logo={channel.logo} isAudio size="lg" />
-              <div>
-                <p className="font-display text-xl font-bold text-white">{channel.name}</p>
-                <p className="text-sm text-slate-400 flex items-center gap-1.5 mt-0.5">
-                  <Radio className="h-3.5 w-3.5 text-rose-400" />
-                  Radio Streaming Langsung
+              <div className="min-w-0">
+                <p className="font-display text-lg sm:text-xl font-bold text-white truncate">{channel.name}</p>
+                <p className="text-xs sm:text-sm text-slate-400 flex items-center gap-1.5 mt-0.5">
+                  <Radio className="h-3.5 w-3.5 text-rose-400 shrink-0" />
+                  <span className="truncate">
+                    {status === 'playing'
+                      ? 'Radio Streaming Langsung'
+                      : status === 'paused'
+                        ? 'Dijeda — ketuk untuk memutar'
+                        : 'Menghubungkan ke stasiun radio...'}
+                  </span>
                 </p>
               </div>
             </div>
@@ -634,7 +740,7 @@ export function VideoPlayer({
               {!usingProxy ? (
                 <button
                   type="button"
-                  onClick={() => setForceProxyOnce(true)}
+                  onClick={() => setConnectionOverride('proxy')}
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-medium text-white transition-colors cursor-pointer whitespace-nowrap"
                 >
                   Coba via Proxy
@@ -642,10 +748,7 @@ export function VideoPlayer({
               ) : (
                 <button
                   type="button"
-                  onClick={() => {
-                    onConnectionModeChange('direct');
-                    setForceProxyOnce(false);
-                  }}
+                  onClick={() => setConnectionOverride('direct')}
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-medium text-white transition-colors cursor-pointer whitespace-nowrap"
                 >
                   Coba Langsung
