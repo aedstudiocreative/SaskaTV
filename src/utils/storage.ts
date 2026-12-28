@@ -162,13 +162,23 @@ export function loadScannedRadio(): Channel[] {
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (item): item is Channel =>
-        Boolean(item) &&
-        typeof item.id === 'string' &&
-        typeof item.name === 'string' &&
-        typeof item.url === 'string'
-    );
+    return parsed
+      .filter(
+        (item): item is Channel =>
+          Boolean(item) &&
+          typeof item.id === 'string' &&
+          typeof item.name === 'string' &&
+          typeof item.url === 'string' &&
+          (item.url.startsWith('https://') || item.url.startsWith('http://'))
+      )
+      .map((item) => ({
+        ...item,
+        logo:
+          typeof item.logo === 'string' &&
+          (item.logo.startsWith('https://') || item.logo.startsWith('http://'))
+            ? item.logo
+            : undefined,
+      }));
   } catch {
     return [];
   }

@@ -88,7 +88,51 @@ function isBlockedIp(ip: string): boolean {
   return true;
 }
 
+const BLOCKED_PORTS = new Set([
+  21, 22, 23, 25, 53, 110, 143, 389, 445, 465, 587, 993, 995, 1433, 1521, 2049,
+  2375, 2376, 3306, 3389, 5432, 5900, 6379, 9200, 11211, 27017,
+]);
+
+const VALID_RANGE_RE = /^bytes=\d*-\d*$/;
+const BLOCKED_PROXY_TYPES = [
+  'text/html',
+  'application/xhtml+xml',
+  'image/svg+xml',
+];
+
+function createRateLimiter(maxRequests: number, windowMs: number) {
+  const buckets = new Map<string, { count: number; resetAt: number }>();
+  let lastCleanup = Date.now();
+
+  return (req: Request, res: Response, next: express.NextFunction): void => {
+    const now = Date.now();
+    if (now - lastCleanup > windowMs) {
+      for (const [k, entry] of buckets) {
+        if (entry.resetAt <= now) buckets.delete(k);
+      }
+      lastCleanup = now;
+    }
+    const key = req.socket.remoteAddress || req.ip || 'unknown';
+    let entry = buckets.get(key);
+    if (!entry || entry.resetAt <= now) {
+      entry = { count: 0, resetAt: now + windowMs };
+      buckets.set(key, entry);
+    }
+    entry.count += 1;
+    if (entry.count > maxRequests) {
+      const retrySec = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retrySec));
+      res.status(429).json({ error: 'Terlalu banyak permintaan. Coba beberapa saat lagi.' });
+      return;
+    }
+    next();
+  };
+}
+
 async function assertPublicHttpUrl(rawUrl: string): Promise<URL> {
+  if (rawUrl.length > 2048) {
+    throw new Error('URL terlalu panjang.');
+  }
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -97,6 +141,15 @@ async function assertPublicHttpUrl(rawUrl: string): Promise<URL> {
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error('Hanya protokol HTTP dan HTTPS yang diizinkan.');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('URL dengan kredensial tertanam tidak diizinkan.');
+  }
+  if (parsed.port) {
+    const portNum = Number(parsed.port);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535 || BLOCKED_PORTS.has(portNum)) {
+      throw new Error('Port tujuan tidak diizinkan.');
+    }
   }
   const host = parsed.hostname.replace(/^\[|\]$/g, '');
   if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
@@ -214,15 +267,28 @@ async function startServer(): Promise<void> {
   app.disable('x-powered-by');
   app.use(express.json({ limit: '64kb' }));
 
+  // Baseline security headers
+  app.use((_req: Request, res: Response, next: express.NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    next();
+  });
+
+  const apiLimiter = createRateLimiter(120, 60_000);
+  const fetchLimiter = createRateLimiter(20, 60_000);
+  const proxyLimiter = createRateLimiter(180, 60_000);
+  const spaLimiter = createRateLimiter(120, 60_000);
+
   // Warm playlist cache at startup
   const initial = loadPlaylist();
   console.log(`SaskaTV loaded ${initial.channels.length} channels across ${initial.categories.length} groups`);
 
-  app.get('/api/health', (_req: Request, res: Response) => {
+  app.get('/api/health', apiLimiter, (_req: Request, res: Response) => {
     res.json({ status: 'ok', channels: loadPlaylist().channels.length });
   });
 
-  app.get('/api/channels', (_req: Request, res: Response) => {
+  app.get('/api/channels', apiLimiter, (_req: Request, res: Response) => {
     const playlist = loadPlaylist();
     res.setHeader('Cache-Control', 'public, max-age=300');
     res.json(playlist);
@@ -236,7 +302,7 @@ async function startServer(): Promise<void> {
     'https://nl1.api.radio-browser.info',
   ];
 
-  app.get('/api/radio/indonesia', async (req: Request, res: Response) => {
+  app.get('/api/radio/indonesia', fetchLimiter, async (req: Request, res: Response) => {
     const forceRefresh = req.query.refresh === '1';
     const rawState = typeof req.query.state === 'string' ? req.query.state.trim() : '';
     const limitParam = Math.min(120, Math.max(10, Number(req.query.limit) || 100));
@@ -374,10 +440,10 @@ async function startServer(): Promise<void> {
   });
 
   // Safe remote M3U importer (prevents CORS issues when users add external playlist URLs)
-  app.post('/api/playlist-fetch', async (req: Request, res: Response) => {
+  app.post('/api/playlist-fetch', fetchLimiter, async (req: Request, res: Response) => {
     const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
-    if (!rawUrl) {
-      res.status(400).json({ error: 'Masukkan URL playlist M3U.' });
+    if (!rawUrl || rawUrl.length > 2048) {
+      res.status(400).json({ error: 'Masukkan URL playlist M3U yang valid.' });
       return;
     }
 
@@ -436,12 +502,12 @@ async function startServer(): Promise<void> {
   });
 
   // Streaming proxy with SSRF protection, custom upstream headers, and HLS manifest rewriting
-  app.get('/api/proxy', async (req: Request, res: Response) => {
+  app.get('/api/proxy', proxyLimiter, async (req: Request, res: Response) => {
     const targetUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
     const channelId = typeof req.query.channelId === 'string' ? req.query.channelId.trim() : '';
 
-    if (!targetUrl) {
-      res.status(400).json({ error: 'Parameter url wajib diisi.' });
+    if (!targetUrl || targetUrl.length > 2048) {
+      res.status(400).json({ error: 'Parameter url wajib diisi dan valid.' });
       return;
     }
 
@@ -452,13 +518,13 @@ async function startServer(): Promise<void> {
     };
 
     // Attach trusted headers from the parsed bundled playlist if channelId matches
-    if (channelId && channelHeaderMap.has(channelId)) {
+    if (channelId && channelId.length <= 128 && channelHeaderMap.has(channelId)) {
       const trusted = sanitizeCustomHeaders(channelHeaderMap.get(channelId));
       Object.assign(upstreamHeaders, trusted);
     }
 
-    if (typeof req.headers.range === 'string') {
-      upstreamHeaders['Range'] = req.headers.range;
+    if (typeof req.headers.range === 'string' && VALID_RANGE_RE.test(req.headers.range.trim())) {
+      upstreamHeaders['Range'] = req.headers.range.trim();
     }
 
     const controller = new AbortController();
@@ -479,17 +545,22 @@ async function startServer(): Promise<void> {
       clearTimeout(timeout);
 
       const contentType = response.headers.get('content-type') || '';
+      const lowerType = contentType.toLowerCase();
       const lowerUrl = finalUrl.toLowerCase();
       const isM3u8 =
-        contentType.toLowerCase().includes('mpegurl') ||
+        lowerType.includes('mpegurl') ||
         lowerUrl.includes('.m3u8');
 
-      res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Cache-Control', 'no-store');
       res.setHeader('X-Content-Type-Options', 'nosniff');
 
       if (!response.ok) {
-        res.status(response.status).send(`Upstream error: ${response.status}`);
+        res.status(response.status).json({ error: `Upstream error: ${response.status}` });
+        return;
+      }
+
+      if (BLOCKED_PROXY_TYPES.some((blocked) => lowerType.includes(blocked))) {
+        res.status(415).json({ error: 'Tipe konten HTML/SVG tidak diizinkan melalui proxy.' });
         return;
       }
 
@@ -554,9 +625,10 @@ async function startServer(): Promise<void> {
   });
 
   // Expose helper check for channel type usage
-  app.get('/api/channels/:id', (req: Request, res: Response) => {
+  app.get('/api/channels/:id', apiLimiter, (req: Request, res: Response) => {
+    const id = typeof req.params.id === 'string' ? req.params.id.slice(0, 128) : '';
     const ch: Channel | undefined = loadPlaylist().channels.find(
-      (item) => item.id === req.params.id
+      (item) => item.id === id
     );
     if (!ch) {
       res.status(404).json({ error: 'Saluran tidak ditemukan.' });
@@ -578,7 +650,7 @@ async function startServer(): Promise<void> {
   } else {
     const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
-    app.get('*', (_req: Request, res: Response) => {
+    app.get('*', spaLimiter, (_req: Request, res: Response) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }

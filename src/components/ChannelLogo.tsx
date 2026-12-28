@@ -60,13 +60,18 @@ export function ChannelLogo({
   const initials = useMemo(() => getInitials(name), [name]);
   const palette = FALLBACK_BG[getColorIndex(name)];
 
-  if (logo && !failed) {
+  const safeLogo =
+    logo && (logo.startsWith('https://') || logo.startsWith('http://'))
+      ? logo
+      : undefined;
+
+  if (safeLogo && !failed) {
     return (
       <div
         className={`relative shrink-0 overflow-hidden bg-[#171C26] border border-white/8 flex items-center justify-center p-1 ${sizeClasses} ${className}`}
       >
         <img
-          src={logo}
+          src={safeLogo}
           alt={name}
           loading="lazy"
           referrerPolicy="no-referrer"

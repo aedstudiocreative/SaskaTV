@@ -149,7 +149,13 @@ function parsePipeHeaders(
     const eqIdx = part.indexOf('=');
     if (eqIdx === -1) continue;
     const key = part.slice(0, eqIdx).trim();
-    const val = decodeURIComponent(part.slice(eqIdx + 1).trim());
+    const rawVal = part.slice(eqIdx + 1).trim();
+    let val = rawVal;
+    try {
+      val = decodeURIComponent(rawVal);
+    } catch {
+      // Keep raw value if percent-encoding is malformed
+    }
     const lowerKey = key.toLowerCase();
     if (lowerKey === 'license_type') {
       out.licenseType = val;
@@ -162,8 +168,18 @@ function parsePipeHeaders(
   return out;
 }
 
+const ATTR_REGEX_MAP: Record<string, RegExp> = {
+  'url-tvg': /url-tvg="([^"]*)"/i,
+  'x-tvg-url': /x-tvg-url="([^"]*)"/i,
+  'tvg-name': /tvg-name="([^"]*)"/i,
+  'tvg-id': /tvg-id="([^"]*)"/i,
+  'tvg-logo': /tvg-logo="([^"]*)"/i,
+  'group-title': /group-title="([^"]*)"/i,
+};
+
 function extractAttr(line: string, attr: string): string | undefined {
-  const re = new RegExp(`${attr}="([^"]*)"`, 'i');
+  const re = ATTR_REGEX_MAP[attr];
+  if (!re) return undefined;
   const match = line.match(re);
   return match ? match[1].trim() : undefined;
 }

@@ -461,22 +461,29 @@ export default function App() {
       throw new Error('Gagal memuat playlist dari URL tersebut.');
     }
 
+    const cleanMeta = (val: string): string =>
+      val.replace(/[\r\n"]/g, ' ').trim();
+
     const lines = ['#EXTM3U'];
     for (const ch of channels) {
-      const logoAttr = ch.logo ? ` tvg-logo="${ch.logo}"` : '';
-      lines.push(`#EXTINF:-1 group-title="${ch.group}"${logoAttr},${ch.name}`);
+      if (!ch.url.startsWith('https://') && !ch.url.startsWith('http://')) continue;
+      const safeLogo =
+        ch.logo && (ch.logo.startsWith('https://') || ch.logo.startsWith('http://'))
+          ? ` tvg-logo="${cleanMeta(ch.logo)}"`
+          : '';
+      lines.push(`#EXTINF:-1 group-title="${cleanMeta(ch.group)}"${safeLogo},${cleanMeta(ch.name)}`);
       if (ch.headers) {
         lines.push(`#EXTHTTP:${JSON.stringify(ch.headers)}`);
       }
       if (ch.licenseType && ch.clearKey && ch.clearKey.length > 0) {
-        lines.push(`#KODIPROP:inputstream.adaptive.license_type=${ch.licenseType}`);
+        lines.push(`#KODIPROP:inputstream.adaptive.license_type=${cleanMeta(ch.licenseType)}`);
         lines.push(
           `#KODIPROP:inputstream.adaptive.license_key=${ch.clearKey
-            .map((p) => `${p.kid}:${p.key}`)
+            .map((p) => `${cleanMeta(p.kid)}:${cleanMeta(p.key)}`)
             .join(',')}`
         );
       }
-      lines.push(ch.url);
+      lines.push(ch.url.replace(/[\r\n]/g, ''));
     }
     const entry: StoredCustomPlaylist = {
       id: `pl-${Date.now().toString(36)}`,
